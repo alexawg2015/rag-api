@@ -1,0 +1,11 @@
+__pycache__
+*.pyc
+*.pyo
+.env
+.git
+.gitignore
+cache/cache_vectors.npy
+cache/cache_entries.json
+data/costs.db
+logs/
+*.log

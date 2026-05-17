@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+sentence-transformers
+numpy
+python-dotenv
+openai
+scikit-learn
+beautifulsoup4
+langfuse
+upstash-redis

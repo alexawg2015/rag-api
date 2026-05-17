@@ -1,0 +1,23 @@
+chunk_000 score=0.808 | # PostgreSQL Indexes — Introduction
+
+Introduction to PostgreSQL Indexes
+Who’s this for
+This text is 
+chunk_055 score=0.711 | epend on your application requirements.
+Conclusion
+Understanding and effectively using indexes is cr
+chunk_054 score=0.686 | useful for indexing points and geometric types, inet, ranges and text vectors. You can find an
+exten
+chunk_025 score=0.587 | he RAM available on a computer. This means that disks can be used to extend RAM, thanks to the btree
+chunk_056 score=0.580 | e remains both fast and efficient. I hope this article taught you at least one or two things you did
+chunk_028 score=0.572 | a Postgres Btree.
+Using multiple indexes
+Postgres can use multiple indexes to handle cases that cann
+chunk_045 score=0.570 | han btrees when indexing longer data such as UUIDs, URLs, etc. Any data type can be indexed with the
+chunk_053 score=0.570 | t it’s better to store it as (or convert it to) tsvector or use the
+pg_trgm
+extension.
+GiST & SP-GiS
+chunk_023 score=0.564 | tatistics in the system catalog cache. And finally indexes require memory for maintenance operations
+chunk_030 score=0.552 | Multi-column indexes
+Multi-column indexes are an alternative for using multiple indexes. They’re gen
