@@ -1,125 +1,169 @@
 # app/semantic_cache.py
-import json
 import time
+import uuid
 import numpy as np
-from pathlib import Path
-from app.config import CACHE_SIMILARITY_THRESHOLD, CACHE_TTL_SECONDS
+from qdrant_client import QdrantClient
+from qdrant_client.models import (
+    Distance, VectorParams, PointStruct, Filter,
+    FieldCondition, Range
+)
+from app.config import (
+    QDRANT_URL, QDRANT_API_KEY,
+    QDRANT_CACHE_COLLECTION, VECTOR_DIM,
+    CACHE_SIMILARITY_THRESHOLD, CACHE_TTL_SECONDS
+)
 
-CACHE_DIR = Path(__file__).parent.parent / "cache"
-CACHE_DIR.mkdir(exist_ok=True)
+
+def _get_client() -> QdrantClient:
+    return QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+
 
 class SemanticCache:
     """
-    In-memory semantic cache з персистентністю на диск.
+    Semantic cache на базі Qdrant Cloud.
 
-    Структура запису:
-      {
-        "query": "original query text",
-        "response": "full LLM response",
-        "sources": ["chunk_001", "chunk_002"],
-        "model": "google/gemma-4-31b-it:free",
-        "created_at": 1234567890.0
-      }
+    Колекція: cache
+    Кожен point = один кешований запит:
+      - vector: embedding запиту 384d
+      - payload: {query, response, sources, model, created_at}
 
-    Вектори зберігаються окремо як numpy матриця [N, dim].
-    При lookup — матричне множення дає cosine similarity для всіх записів одразу.
+    TTL реалізовано через поле created_at в payload —
+    Qdrant не має вбудованого TTL, тому фільтруємо при lookup.
+
+    Кеш глобальний — всі API ключі бачать один кеш
+    (це публічний Q&A bot, не приватні дані).
+
+    Чому Qdrant замість NumPy файлів?
+      - Персистентність між рестартами без локальних файлів
+      - Cloud-hosted — працює на будь-якому сервері
+      - Вбудований vector search — не треба рахувати cosine вручну
     """
 
-    VECTORS_FILE = CACHE_DIR / "cache_vectors.npy"
-    ENTRIES_FILE = CACHE_DIR / "cache_entries.json"
-
     def __init__(self):
-        self._vectors: np.ndarray | None = None  # [N, dim]
-        self._entries: list[dict] = []
-        self._load()
+        self._client = _get_client()
+        self._ensure_collection()
+        self._evict_expired()
+        count = self._client.count(QDRANT_CACHE_COLLECTION).count
+        print(f"[Cache] Qdrant cache готовий. Записів: {count}")
 
-    def _load(self):
-        """Завантажуємо кеш з диску при старті."""
-        if self.VECTORS_FILE.exists() and self.ENTRIES_FILE.exists():
-            self._vectors = np.load(str(self.VECTORS_FILE))
-            with open(self.ENTRIES_FILE, encoding="utf-8") as f:
-                self._entries = json.load(f)
-            self._evict_expired()
-            print(f"[Cache] Завантажено {len(self._entries)} записів")
-        else:
-            print("[Cache] Порожній кеш")
+    def _ensure_collection(self):
+        """Створюємо колекцію і індекс для TTL фільтрації."""
+        from qdrant_client.models import PayloadSchemaType
+        
+        collections = [c.name for c in self._client.get_collections().collections]
+        if QDRANT_CACHE_COLLECTION not in collections:
+            self._client.create_collection(
+                collection_name=QDRANT_CACHE_COLLECTION,
+                vectors_config=VectorParams(
+                    size=VECTOR_DIM,
+                    distance=Distance.COSINE,
+                ),
+            )
+            print(f"[Cache] Створено колекцію: {QDRANT_CACHE_COLLECTION}")
 
-    def _save(self):
-        """Зберігаємо кеш на диск після кожного запису."""
-        if self._vectors is not None and len(self._entries) > 0:
-            np.save(str(self.VECTORS_FILE), self._vectors)
-            with open(self.ENTRIES_FILE, "w", encoding="utf-8") as f:
-                json.dump(self._entries, f, ensure_ascii=False, indent=2)
+        # індекс для фільтрації по created_at (потрібен для Range filter)
+        try:
+            self._client.create_payload_index(
+                collection_name=QDRANT_CACHE_COLLECTION,
+                field_name="created_at",
+                field_schema=PayloadSchemaType.FLOAT,
+            )
+        except Exception:
+            pass  # індекс вже існує
 
     def _evict_expired(self):
         """
-        Видаляємо записи старші за TTL при завантаженні.
-        TTL береться з config.py — централізоване управління.
+        Видаляємо записи старші за TTL.
+        Qdrant не має вбудованого TTL — фільтруємо по created_at.
         """
-        now = time.time()
-        valid_indices = [
-            i for i, e in enumerate(self._entries)
-            if now - e["created_at"] < CACHE_TTL_SECONDS
-        ]
+        cutoff = time.time() - CACHE_TTL_SECONDS
+        try:
+            self._client.delete(
+                collection_name=QDRANT_CACHE_COLLECTION,
+                points_selector=Filter(
+                    must=[
+                        FieldCondition(
+                            key="created_at",
+                            range=Range(lt=cutoff),
+                        )
+                    ]
+                ),
+            )
+        except Exception as e:
+            print(f"[Cache] Eviction error: {e}")
 
-        if len(valid_indices) < len(self._entries):
-            expired = len(self._entries) - len(valid_indices)
-            print(f"[Cache] Видалено {expired} застарілих записів")
-            self._entries = [self._entries[i] for i in valid_indices]
-            if self._vectors is not None and len(valid_indices) > 0:
-                self._vectors = self._vectors[valid_indices]
-            elif len(valid_indices) == 0:
-                self._vectors = None
+    @property
+    def _entries(self) -> list:
+        """Для сумісності з /health endpoint."""
+        return [None] * self._client.count(QDRANT_CACHE_COLLECTION).count
 
     def lookup(self, query_vec: np.ndarray) -> dict | None:
         """
         Шукаємо схожий запит в кеші.
-
-        query_vec: нормалізований вектор [dim]
-        Повертає entry якщо similarity > CACHE_SIMILARITY_THRESHOLD, інакше None.
-
-        Математика: scores = vectors @ query_vec = cosine similarity
-        для нормалізованих векторів (dot product = cos(θ)).
+        Фільтруємо тільки свіжі записи (TTL).
         """
-        if self._vectors is None or len(self._entries) == 0:
+        cutoff = time.time() - CACHE_TTL_SECONDS
+        try:
+            results = self._client.query_points(
+                collection_name=QDRANT_CACHE_COLLECTION,
+                query=query_vec.tolist(),
+                limit=1,
+                query_filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="created_at",
+                            range=Range(gte=cutoff),
+                        )
+                    ]
+                ),
+            ).points
+        except Exception as e:
+            print(f"[Cache] Lookup error: {e}")
             return None
 
-        scores = self._vectors @ query_vec.astype(np.float32)
-        best_idx = int(np.argmax(scores))
-        best_score = float(scores[best_idx])
+        if not results:
+            print(f"[Cache] MISS")
+            return None
 
+        best = results[0]
+        best_score = best.score
         print(f"[Cache] Best similarity: {best_score:.3f} (threshold={CACHE_SIMILARITY_THRESHOLD})")
 
         if best_score >= CACHE_SIMILARITY_THRESHOLD:
-            print(f"[Cache] HIT! Query: '{self._entries[best_idx]['query'][:50]}...'")
-            return self._entries[best_idx]
+            print(f"[Cache] HIT! Query: '{best.payload['query'][:50]}...'")
+            return best.payload
 
         print(f"[Cache] MISS")
         return None
 
     def store(self, query_vec: np.ndarray, query: str,
-              response: str, sources: list[str], model: str):
-        """
-        Зберігаємо новий запис в кеш після успішної LLM відповіді.
-        created_at використовується для TTL eviction при наступному завантаженні.
-        """
-        entry = {
-            "query": query,
-            "response": response,
-            "sources": sources,
-            "model": model,
-            "created_at": time.time(),
-        }
-        self._entries.append(entry)
-
-        vec = query_vec.astype(np.float32).reshape(1, -1)
-        if self._vectors is None:
-            self._vectors = vec
-        else:
-            self._vectors = np.vstack([self._vectors, vec])
-
-        self._save()
-        print(f"[Cache] Збережено. Всього в кеші: {len(self._entries)}")
+            response: str, sources: list[str], model: str):
+        """Зберігаємо новий запис в кеш після успішної LLM відповіді."""
+        try:
+            point = PointStruct(
+                id=str(uuid.uuid4()),
+                vector=query_vec.tolist(),
+                payload={
+                    "query": query,
+                    "response": response,
+                    "sources": sources,
+                    "model": model,
+                    "created_at": time.time(),
+                },
+            )
+            self._client.upsert(
+                collection_name=QDRANT_CACHE_COLLECTION,
+                points=[point],
+            )
+            count = self._client.count(QDRANT_CACHE_COLLECTION).count
+            print(f"[Cache] Збережено. Всього в кеші: {count}")
+        except Exception as e:
+            print(f"[Cache] Store error: {e}")
+            # Спробуємо відновити колекцію
+            try:
+                self._ensure_collection()
+            except Exception:
+                pass
 
 
 _cache: SemanticCache | None = None

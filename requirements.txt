@@ -8,3 +8,4 @@ scikit-learn
 beautifulsoup4
 langfuse
 upstash-redis
+qdrant-client

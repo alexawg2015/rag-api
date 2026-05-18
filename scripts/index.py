@@ -79,6 +79,16 @@ def embed_with_cache(chunks: list[dict], embedder) -> np.ndarray:
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--force-reembed", action="store_true")
+    args = parser.parse_args()
+
+    # Якщо force-reembed — видаляємо кеш embeddings
+    if args.force_reembed and EMBEDDINGS_CACHE.exists():
+        EMBEDDINGS_CACHE.unlink()
+        print("Embeddings cache cleared")
+
     text = read_document(DATA_DIR / "source.md")
     chunks = chunk_text(text)
     embedder = get_embedder()

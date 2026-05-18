@@ -115,6 +115,8 @@ async def chat_stream(req: ChatRequest, request: Request, auth=Depends(verify_ke
     # Якби викликали embed двічі — подвоїли б час і витрати на CPU.
     q_vec = _embedder.embed_one(req.message)
 
+    print(f"[Request] Query: '{req.message[:80]}...' " if len(req.message) > 80 else f"[Request] Query: '{req.message}'", flush=True)
+
     # ── 4. Semantic cache ─────────────────────────────────────────────────────
     # Cache check ПЕРЕД rate limit #2 і LLM.
     # Cache HIT не витрачає LLM токени — не рахуємо в LLM ліміт.
@@ -123,8 +125,18 @@ async def chat_stream(req: ChatRequest, request: Request, auth=Depends(verify_ke
         # Cache HIT — стрімимо збережену відповідь по словах для UX consistency.
         # Користувач бачить той самий streaming ефект, але відповідь з кешу.
         async def stream_cached():
+            t_start = time.time()
+
+            # логуємо який запит взяли з кешу
+            print(f"[Cache] HIT — original query: '{cached['query'][:80]}'", flush=True)
+
             for word in cached["response"].split(" "):
                 yield f"data: {json.dumps({'type': 'token', 'content': word + ' '})}\n\n"
+
+                
+            latency_ms = int((time.time() - t_start) * 1000)
+            print(f"[Cache] HIT served in {latency_ms}ms (vs LLM ~10-80s)", flush=True)
+    
 
             # Трейсинг cache HIT
             trace_request(
@@ -145,6 +157,7 @@ async def chat_stream(req: ChatRequest, request: Request, auth=Depends(verify_ke
             )
 
             yield f"data: {json.dumps({'type': 'done', 'usage': {'input_tokens': 0, 'output_tokens': 0}, 'cost_usd': 0.0, 'sources': cached['sources'], 'cache_hit': True})}\n\n"
+
         return StreamingResponse(stream_cached(), media_type="text/event-stream")
 
     # ── 5. Rate limit #2 — важкий, перед LLM ─────────────────────────────────
@@ -255,6 +268,7 @@ async def chat_stream(req: ChatRequest, request: Request, auth=Depends(verify_ke
                     ttft_ms=int((t_first_token - t_start) * 1000) if t_first_token else 0,
                     cache_hit=False,
                     fallback_used=fallback_used,
+                    output_filtered=output_filtered,
                 )
 
                 # Трейсинг в Langfuse — логуємо повний pipeline

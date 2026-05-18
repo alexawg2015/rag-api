@@ -4,3 +4,6 @@ cache/
 logs/
 __pycache__/
 *.pyc
+tmp.py
+body.json
+hey.exe
